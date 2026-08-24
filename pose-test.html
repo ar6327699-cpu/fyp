@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Professional GLB Viewer + Stable Tracking</title>
+<style>
+  body { margin: 0; background: #070910; overflow: hidden; font-family: sans-serif; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  #info {
+    position: fixed; top: 20px; left: 20px; z-index: 10;
+    background: rgba(12, 16, 26, 0.85); color: #00f0ff; padding: 12px 18px;
+    border-radius: 10px; border: 1px solid rgba(255,255,255,0.15); font-size: 14px;
+  }
+  #webcam-preview {
+    position: fixed; bottom: 20px; right: 20px; width: 160px; height: 120px;
+    border: 2px solid #00f0ff; border-radius: 8px; transform: scaleX(-1); z-index: 10;
+    object-fit: cover; opacity: 0.8;
+  }
+</style>
+<!-- MediaPipe Pose Script -->
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/pose@0.5.1675469404/pose.js"></script>
+</head>
+<body>
+
+<div id="info">🚀 Status: <span id="statusTxt">System Ready! Camera ke samne aao.</span></div>
+<video id="video" autoplay playsinline muted id="webcam-preview" style="position:fixed; bottom:20px; right:20px; width:160px; height:120px; border-radius:8px; border:2px solid #00f0ff; transform:scaleX(-1); z-index:10;"></video>
+
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+
+<script type="module">
+import * as THREE from "three";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+
+const statusTxt = document.getElementById("statusTxt");
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x070910);
+
+const camera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 0.1, 1000);
+camera.position.set(0, 1.5, 3);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x444444, 2));
+const dirLight = new THREE.DirectionalLight(0xffffff, 2);
+dirLight.position.set(0, 5, 5);
+scene.add(dirLight);
+
+let leftArmBone = null;
+let rightArmBone = null;
+let leftBindQuat = null;
+let rightBindQuat = null;
+
+// Load GLB
+new GLTFLoader().load("./my_mesh.glb", (gltf) => {
+  scene.add(gltf.scene);
+
+  gltf.scene.traverse((obj) => {
+    if (obj.isBone) {
+      if (obj.name === "mixamorig:LeftArm" || obj.name === "mixamorigLeftArm" || obj.name.endsWith("LeftArm")) {
+        leftArmBone = obj;
+        leftBindQuat = obj.quaternion.clone();
+      }
+      if (obj.name === "mixamorig:RightArm" || obj.name === "mixamorigRightArm" || obj.name.endsWith("RightArm")) {
+        rightArmBone = obj;
+        rightBindQuat = obj.quaternion.clone();
+      }
+    }
+  });
+
+  if (leftArmBone && rightArmBone) {
+    statusTxt.textContent = "✅ Bones Connected Successfully!";
+    statusTxt.style.color = "#00e676";
+  } else {
+    statusTxt.textContent = "❌ Bones missing!";
+    statusTxt.style.color = "#ff3d57";
+  }
+}, undefined, (err) => {
+  console.error("Load error:", err);
+});
+
+// MediaPipe Setup
+const pose = new Pose({
+  locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/pose@0.5.1675469404/${f}`
+});
+pose.setOptions({
+  modelComplexity: 1,
+  smoothLandmarks: true,
+  minDetectionConfidence: 0.6,
+  minTrackingConfidence: 0.6
+});
+
+const _euler = new THREE.Euler();
+const _quat = new THREE.Quaternion();
+
+pose.onResults(results => {
+  if (!results.poseLandmarks) return;
+  const lm = results.poseLandmarks;
+
+  // Stable 2D-to-Rotation mapping (Z-angle and X-bend)
+  // Left Arm (Index 11, 13)
+  if (leftArmBone && leftBindQuat && lm[11] && lm[13] && lm[11].visibility > 0.5 && lm[13].visibility > 0.5) {
+    const dx = lm[13].x - lm[11].x;
+    const dy = lm[13].y - lm[11].y;
+    const angleZ = Math.atan2(dy, dx);
+    
+    _euler.set(0, 0, angleZ + 1.57, 'XYZ');
+    _quat.setFromEuler(_euler);
+    leftArmBone.quaternion.slerp(leftBindQuat.clone().multiply(_quat), 0.3);
+  }
+
+  // Right Arm (Index 12, 14)
+  if (rightArmBone && rightBindQuat && lm[12] && lm[14] && lm[12].visibility > 0.5 && lm[14].visibility > 0.5) {
+    const dx = lm[14].x - lm[12].x;
+    const dy = lm[14].y - lm[12].y;
+    const angleZ = Math.atan2(dy, dx);
+    
+    _euler.set(0, 0, angleZ - 1.57, 'XYZ');
+    _quat.setFromEuler(_euler);
+    rightArmBone.quaternion.slerp(rightBindQuat.clone().multiply(_quat), 0.3);
+  }
+});
+
+// Webcam Stream
+const video = document.getElementById("video");
+navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } })
+  .then(stream => {
+    video.srcObject = stream;
+    video.play();
+    function sendFrame() {
+      pose.send({ image: video }).then(() => {
+        requestAnimationFrame(sendFrame);
+      }).catch(() => {
+        requestAnimationFrame(sendFrame);
+      });
+    }
+    sendFrame();
+  })
+  .catch(err => { console.error("Camera error:", err); });
+
+window.addEventListener("resize", () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+function animate() {
+  requestAnimationFrame(animate);
+  controls.update();
+  renderer.render(scene, camera);
+}
+animate();
+</script>
+</body>
+</html>
